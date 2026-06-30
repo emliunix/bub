@@ -51,45 +51,30 @@ NO_ACCESS_MESSAGE = "You are not allowed to chat with me. Please deploy your own
 # connection (CLOSE-WAIT), so we guard the whole call with asyncio.wait_for.
 _GET_UPDATES_DEADLINE = 60.0
 
-# Liveness monitor: how often we check that polling is still making progress,
-# and how long without any get_updates activity before we force a restart.
-_POLL_LIVENESS_INTERVAL = 60.0
-_POLL_STALE_THRESHOLD = 300.0
-
 # Module-level timestamp of the last get_updates call start or successful return.
 # There is only one TelegramChannel per process, so a shared float is enough.
+# It is used for diagnostics when the polling task exits unexpectedly.
 _last_poll_activity: float | None = None
 
 # Keep the original ExtBot.get_updates so we can patch exactly once even if
-# TelegramChannel.start() is called multiple times (e.g. after a liveness restart).
+# polling is rescheduled multiple times.
 _original_get_updates: Callable[..., Coroutine[Any, Any, Any]] | None = None
 
 
 def _ensure_get_updates_patched() -> None:
-    """Patch ExtBot.get_updates once to avoid double-wrapping on restart."""
+    """Patch ExtBot.get_updates once to avoid double-wrapping on reschedule."""
     global _original_get_updates
     if _original_get_updates is None:
         _original_get_updates = ExtBot.get_updates
         ExtBot.get_updates = _wrap_get_updates(ExtBot.get_updates)
 
 
-async def _cancel_stale_task(task: asyncio.Task) -> None:
-    """Best-effort cancellation of a get_updates task that exceeded its deadline."""
-    if not task.done():
-        task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await task
-
-
 def _wrap_get_updates(get_updates: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[..., Coroutine[Any, Any, Any]]:
-    """Wrap Bot.get_updates with a wall-clock deadline and fire-and-forget cleanup.
+    """Wrap Bot.get_updates with a wall-clock deadline.
 
     When the underlying httpx/httpcore read stalls on a half-dead proxy
-    connection, ``asyncio.wait_for`` still raises ``TimeoutError`` because it
-    does not depend on the socket returning data. The original get_updates task
-    is shielded so ``wait_for`` does not block waiting for its cancellation;
-    we then spawn a fire-and-forget task to cancel the stale work and let PTB's
-    network retry loop immediately try again.
+    connection, ``asyncio.wait_for`` raises ``TimeoutError`` independently of
+    the socket state. PTB's network retry loop then retries immediately.
     """
     async def wrapper(_self: Bot, *args: Any, **kwargs: Any) -> Any:
         global _last_poll_activity
@@ -102,18 +87,16 @@ def _wrap_get_updates(get_updates: Callable[..., Coroutine[Any, Any, Any]]) -> C
             coro = get_updates(*args, **kwargs)
         else:
             coro = get_updates(_self, *args, **kwargs)
-        task = asyncio.create_task(coro)
         try:
-            result = await asyncio.wait_for(asyncio.shield(task), timeout=_GET_UPDATES_DEADLINE)
+            result = await asyncio.wait_for(coro, timeout=_GET_UPDATES_DEADLINE)
             _last_poll_activity = time.monotonic()
             logger.debug("telegram.get_updates call success")
             return result
-        except TimeoutError:
+        except asyncio.TimeoutError:
             logger.warning(
-                "telegram.get_updates watchdog timeout after {:.1f}s, spawning cancellation",
+                "telegram.get_updates watchdog timeout after {:.1f}s",
                 _GET_UPDATES_DEADLINE,
             )
-            asyncio.create_task(_cancel_stale_task(task))
             raise TimedOut("get_updates watchdog timeout") from None
 
     return wrapper
@@ -234,10 +217,9 @@ class TelegramChannel(Channel):
         self._parser = TelegramMessageParser(bot_getter=lambda: self._app.bot)
         self._typing_tasks: dict[str, asyncio.Task] = {}
         self._idle_tracker = IdleTracker.create()
-        self._poll_liveness_task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
-        self._restart_count = 0
-        self._last_restart_time: float | None = None
+        self._polling_task: asyncio.Task | None = None
+        self._polling_reschedule_count = 0
 
     @property
     def enabled(self) -> bool:
@@ -251,7 +233,6 @@ class TelegramChannel(Channel):
         await self._idle_tracker.start()
         self._stop_event = stop_event
         await self._build_and_start_polling()
-        self._poll_liveness_task = asyncio.create_task(self._poll_liveness_monitor())
 
     async def _build_and_start_polling(self) -> None:
         proxy = self._settings.proxy
@@ -271,9 +252,9 @@ class TelegramChannel(Channel):
             builder = builder.proxy(proxy)
         # Guard get_updates with a wall-clock deadline. httpx's read_timeout can
         # fail to fire on half-dead TLS/proxy connections; this wrapper retries
-        # promptly and spawns a fire-and-forget cancellation of the stale task.
-        # ExtBot uses __slots__ and forbids setting get_updates on the instance,
-        # so patch the class method instead. Patch once so restarts don't double-wrap.
+        # promptly. ExtBot uses __slots__ and forbids setting get_updates on the
+        # instance, so patch the class method instead. Patch once so reschedules
+        # don't double-wrap.
         _ensure_get_updates_patched()
         self._app = builder.build()
         self._app.add_handler(CommandHandler("start", self._on_start))
@@ -289,79 +270,69 @@ class TelegramChannel(Channel):
         global _last_poll_activity
         _last_poll_activity = time.monotonic()
 
-    async def _restart_polling(self) -> None:
-        """Stop and restart the Telegram updater/polling loop without killing the channel."""
-        logger.info("telegram.poll.restart.begin")
-        updater = self._app.updater
+        # PTB stores the polling task in a mangled attribute. Attach a done
+        # callback so we can capture the root cause if it exits unexpectedly
+        # and reschedule polling rather than leaving the gateway unresponsive.
+        self._polling_task = updater._Updater__polling_task
+        if self._polling_task is not None:
+            self._polling_task.add_done_callback(self._on_polling_task_done)
+
+    def _on_polling_task_done(self, task: asyncio.Task) -> None:
+        """Log why PTB's polling task exited and reschedule unless shutting down."""
+        if self._stop_event is not None and self._stop_event.is_set():
+            logger.info("telegram.polling_task.done shutdown")
+            return
+
+        exc: BaseException | None = None
         try:
-            if updater is not None and updater.running:
-                await asyncio.wait_for(updater.stop(), timeout=30)
-            await asyncio.wait_for(self._app.stop(), timeout=30)
-            await asyncio.wait_for(self._app.shutdown(), timeout=30)
-        except asyncio.TimeoutError:
-            logger.warning("telegram.poll.restart.shutdown_timeout")
-        except Exception:
-            logger.exception("telegram.poll.restart.shutdown_error")
-        await self._build_and_start_polling()
-        logger.info("telegram.poll.restart.done")
+            exc = task.exception()
+        except asyncio.CancelledError:
+            logger.warning("telegram.polling_task.done cancelled")
+        except Exception as e:
+            logger.exception("telegram.polling_task.done exception_fetch_error")
+            exc = e
 
-    async def _poll_liveness_monitor(self) -> None:
-        """Watch that Telegram polling is still making progress and restart it if not."""
-        while self._stop_event is not None and not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=_POLL_LIVENESS_INTERVAL)
-            except TimeoutError:
-                pass
-            else:
-                return
-
-            last = _last_poll_activity
-            if last is None:
-                # Polling hasn't recorded any activity yet; wait for next interval.
-                continue
-
-            elapsed = time.monotonic() - last
-            if elapsed < _POLL_STALE_THRESHOLD:
-                continue
-
+        if exc is not None:
+            logger.exception(
+                "telegram.polling_task.done unexpected exit; rescheduling (count=%s)",
+                self._polling_reschedule_count,
+                exc_info=exc,
+            )
+        else:
             logger.warning(
-                "telegram.poll.stale elapsed={:.1f}s threshold={:.1f}s restart_count={}",
-                elapsed,
-                _POLL_STALE_THRESHOLD,
-                self._restart_count,
+                "telegram.polling_task.done cleanly; rescheduling (count=%s)",
+                self._polling_reschedule_count,
             )
 
-            now = time.monotonic()
-            if self._last_restart_time is not None and (now - self._last_restart_time) < _POLL_STALE_THRESHOLD:
-                logger.error(
-                    "telegram.poll.restart.too_frequent last_restart={:.1f}s ago; escalating to process exit",
-                    now - self._last_restart_time,
-                )
-                import sys
+        # Reschedule from a fresh task so the done callback does not recurse.
+        asyncio.create_task(self._reschedule_polling())
 
-                sys.exit(1)
+    async def _reschedule_polling(self) -> None:
+        """Stop the current updater and start a new polling task."""
+        self._polling_reschedule_count += 1
+        logger.info(
+            "telegram.polling_task.reschedule start count=%s last_poll_activity=%s",
+            self._polling_reschedule_count,
+            _last_poll_activity,
+        )
+        try:
+            updater = self._app.updater
+            if updater is not None and updater.running:
+                await updater.stop()
+            await self._app.stop()
+            await self._app.shutdown()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("telegram.polling_task.reschedule cleanup_error")
 
-            self._restart_count += 1
-            self._last_restart_time = now
-            try:
-                await asyncio.wait_for(self._restart_polling(), timeout=90)
-            except asyncio.TimeoutError:
-                logger.error("telegram.poll.restart.timeout; escalating to process exit")
-                import sys
-
-                sys.exit(1)
-            except Exception:
-                logger.exception("telegram.poll.restart.failed; escalating to process exit")
-                import sys
-
-                sys.exit(1)
+        try:
+            await self._build_and_start_polling()
+            logger.info("telegram.polling_task.reschedule done")
+        except Exception:
+            logger.exception("telegram.polling_task.reschedule start_failed")
 
     async def stop(self) -> None:
-        if self._poll_liveness_task is not None and not self._poll_liveness_task.done():
-            self._poll_liveness_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._poll_liveness_task
-        self._poll_liveness_task = None
         updater = self._app.updater
         with contextlib.suppress(Exception):
             if updater is not None and updater.running:
