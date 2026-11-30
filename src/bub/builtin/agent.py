@@ -52,6 +52,7 @@ from republic.tape.session import TapeSession, prompt_entry
 from republic.tools.context import ToolContext
 from republic.tools.executor import ToolExecutor
 
+from bub.builtin.context import reopen_entry
 from bub.builtin.settings import AgentSettings, load_settings
 from bub.framework import BubFramework
 from bub.skills import discover_skills, render_skills_prompt
@@ -388,6 +389,10 @@ class Agent:
                 context=ToolContext(tape=session.name, run_id=tool_call.result.request.run_id, state=state),
             )
             next_chat = await session.add_tool_results(tool_call, execution.tool_results)
+            if reopen := reopen_entry(
+                next_chat.entries, tool_call.tool_calls, execution.tool_results, **tool_call.metas
+            ):
+                next_chat.entries.append(reopen)
             await self._log_step(session, step, start, "continue", **tool_call.metas)
             return next_chat
         except Exception as exc:
@@ -409,7 +414,8 @@ class Agent:
                 },
                 **metas,
             ),
-            TapeEntry.system(CONTEXT_EXCEEDED_HAND_OFF_PROMPT, **metas),
+            # The note is the user turn that re-opens the truncated context.
+            prompt_entry(CONTEXT_EXCEEDED_HAND_OFF_PROMPT, **metas),
         ]
         return await create_chat(entries)
 

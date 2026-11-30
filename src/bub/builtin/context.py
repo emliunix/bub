@@ -8,6 +8,7 @@ from typing import Any
 
 from republic import TapeContext, TapeEntry
 from republic.tape.context import ReasoningStrategy
+from republic.tape.session import prompt_entry
 
 
 def default_tape_context() -> TapeContext:
@@ -48,9 +49,12 @@ def _select_messages(entries: Iterable[TapeEntry], _context: TapeContext) -> lis
 
 
 def _append_anchor_entry(messages: list[dict[str, Any]], entry: TapeEntry) -> None:
+    messages.append({"role": "assistant", "content": _anchor_text(entry)})
+
+
+def _anchor_text(entry: TapeEntry) -> str:
     payload = entry.payload
-    content = f"[Anchor created: {payload.get('name')}]: {json.dumps(payload.get('state'), ensure_ascii=False)}"
-    messages.append({"role": "assistant", "content": content})
+    return f"[Anchor created: {payload.get('name')}]: {json.dumps(payload.get('state'), ensure_ascii=False)}"
 
 
 def _append_message_entry(messages: list[dict[str, Any]], entry: TapeEntry) -> None:
@@ -118,3 +122,31 @@ def _render_tool_result(result: object) -> str:
         return json.dumps(result, ensure_ascii=False)
     except TypeError:
         return str(result)
+
+
+REOPEN_PROMPT = (
+    "The tape was re-anchored by the tool calls below; entries before the newest anchor are no longer in context."
+)
+
+
+def reopen_entry(
+    entries: list[TapeEntry],
+    calls: list[dict[str, Any]],
+    results: list[Any],
+    **meta: Any,
+) -> TapeEntry | None:
+    """Return the user turn that re-opens the context window a tool step cut with an anchor, if needed.
+
+    An anchor drops the tool turn the next model call would answer, so the window it opens must be
+    re-opened by a user turn: the anchors and the tool results of that step, carried over as one message.
+    A user message the step appended after the anchor re-opens the window by itself.
+    """
+    anchors = [entry for entry in entries if entry.kind == "anchor"]
+    if not anchors:
+        return None
+    if any(entry.payload.get("role") == "user" for entry in entries[entries.index(anchors[-1]) + 1 :]):
+        return None
+    lines = [REOPEN_PROMPT, *(_anchor_text(anchor) for anchor in anchors), "Tool results:"]
+    for call, result in zip(calls, results, strict=True):
+        lines.append(f"[{call.get('function', {}).get('name')}] {_render_tool_result(result)}")
+    return prompt_entry("\n".join(lines), **meta)
