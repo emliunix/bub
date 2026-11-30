@@ -36,8 +36,9 @@ async def hang() -> None:
     await asyncio.Event().wait()
 
 
-async def exit_cleanly() -> None:
-    return None
+async def poll_empty() -> None:
+    """One long poll that returns no updates, as a healthy poll does every few seconds."""
+    await asyncio.sleep(0.01)
 
 
 def exit_with(error: BaseException) -> PollBehaviour:
@@ -71,12 +72,18 @@ class StartFails:
     error: Exception = field(default_factory=lambda: NetworkError("get_me failed"))
 
 
+@dataclass(frozen=True)
+class PollingEndsCleanly:
+    """Build an application whose polling loop ends on its own without an error, as when the updater stops running."""
+
+
 class FakeUpdater:
     """What the channel uses from ``telegram.ext.Updater``, with PTB 22.8's loop and ``stop()`` semantics."""
 
-    def __init__(self, poll: PollBehaviour, start_error: Exception | None = None) -> None:
+    def __init__(self, poll: PollBehaviour, start_error: Exception | None = None, end_after_poll: bool = False) -> None:
         self._poll = poll
         self._start_error = start_error
+        self._end_after_poll = end_after_poll
         self._running = False
         self._stop_event: asyncio.Event | None = None
         self._action_task: asyncio.Task[None] | None = None
@@ -112,16 +119,23 @@ class FakeUpdater:
         self.last_poll_task = task
 
     async def _poll_loop(self) -> None:
-        # PTB's network_retry_loop: every poll runs as a task of its own. A stop ends the loop cleanly; an exception in the
-        # poll ends the polling task with that exception. A cancellation of this loop does not reach the poll task.
-        self._action_task = asyncio.create_task(self._poll(), name="fake-polling-action")
-        stopper = asyncio.create_task(self._stop_event.wait())
-        done, pending = await asyncio.wait({self._action_task, stopper}, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        if stopper in done:
-            return
-        self._action_task.result()
+        # PTB's network_retry_loop: every poll runs as a task of its own and a poll that returns is followed by the next.
+        # A stop ends the loop cleanly; an exception in a poll ends the polling task with that exception. A cancellation of
+        # this loop does not reach the poll task.
+        while self._running:
+            telegram_module._last_poll_activity = (
+                time.monotonic()
+            )  # a real poll enters get_updates, which records activity
+            self._action_task = asyncio.create_task(self._poll(), name="fake-polling-action")
+            stopper = asyncio.create_task(self._stop_event.wait())
+            done, pending = await asyncio.wait({self._action_task, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            if stopper in done:
+                return
+            self._action_task.result()
+            if self._end_after_poll:
+                self._running = False
 
     async def stop(self) -> None:
         if not self._running:
@@ -146,6 +160,8 @@ class FakeApplication:
         self.handlers: list[Any] = []
         if isinstance(poll, StartFails):
             self.updater = FakeUpdater(hang, start_error=poll.error)
+        elif isinstance(poll, PollingEndsCleanly):
+            self.updater = FakeUpdater(poll_empty, end_after_poll=True)
         else:
             self.updater = FakeUpdater(poll)
         self.bot = SimpleNamespace(shutdown=self._bot_shutdown)
@@ -194,7 +210,7 @@ class FakeApplicationBuilder:
         return self
 
     def build(self) -> FakeApplication:
-        poll = self._behaviours.pop(0) if self._behaviours else hang
+        poll = self._behaviours.pop(0) if self._behaviours else poll_empty
         app = FakeApplication(poll)
         self._apps.append(app)
         return app
@@ -295,7 +311,7 @@ async def _quiesce(channel: TelegramChannel, harness: Harness) -> None:
 async def test_polling_task_exit_with_exception_logs_that_exception(load_config, harness: Harness) -> None:
     """When the polling task dies with an exception, the log carries that exception."""
     error = RuntimeError("get_updates loop died")
-    harness.behaviours[:] = [exit_with(error), hang]
+    harness.behaviours[:] = [exit_with(error), poll_empty]
     channel = await _started_channel(load_config)
     try:
         await _until(lambda: len(harness.apps) == 2)
@@ -311,7 +327,7 @@ async def test_polling_task_exit_with_exception_logs_that_exception(load_config,
 async def test_exit_with_exception_still_stops_and_shuts_down_the_old_app(load_config, harness: Harness) -> None:
     """An exception exit does not skip stopping and shutting down the application that owned the dead task."""
     error = RuntimeError("dead")
-    harness.behaviours[:] = [exit_with(error), hang]
+    harness.behaviours[:] = [exit_with(error), poll_empty]
     channel = await _started_channel(load_config)
     try:
         await _until(lambda: len(harness.apps) == 2)
@@ -325,7 +341,7 @@ async def test_exit_with_exception_still_stops_and_shuts_down_the_old_app(load_c
 @pytest.mark.asyncio
 async def test_clean_polling_task_exit_is_rebuilt_once(load_config, harness: Harness) -> None:
     """A polling task that returns without error is rebuilt, with nothing treated as a failure."""
-    harness.behaviours[:] = [exit_cleanly, hang]
+    harness.behaviours[:] = [PollingEndsCleanly(), poll_empty]
     channel = await _started_channel(load_config)
     try:
         await _until(lambda: len(harness.apps) == 2)
@@ -355,7 +371,7 @@ async def test_polling_that_keeps_dying_exit_the_process(
 ) -> None:
     """When more polling tasks than allowed die in quick succession, the process exits; systemd then restarts it."""
     monkeypatch.setattr(telegram_module, "_RESCHEDULE_MAX_FAST_FAILURES", 3, raising=False)
-    harness.behaviours[:] = [exit_with(RuntimeError("again")) for _ in range(3)]
+    harness.behaviours[:] = [exit_with(RuntimeError("again")) for _ in range(4)]
     channel = await _started_channel(load_config)
     try:
         await _until(lambda: len(harness.exits) >= 1)
@@ -373,7 +389,13 @@ async def test_rebuild_failures_back_off_without_exiting_and_recover_once_starti
     """A rebuild that cannot start (no route to Telegram) is retried with backoff; the process is not restarted for it."""
     monkeypatch.setattr(telegram_module, "_RESCHEDULE_MAX_FAST_FAILURES", 2, raising=False)
     die = asyncio.Event()
-    harness.behaviours[:] = [exit_after(die, RuntimeError("first")), StartFails(), StartFails(), StartFails(), hang]
+    harness.behaviours[:] = [
+        exit_after(die, RuntimeError("first")),
+        StartFails(),
+        StartFails(),
+        StartFails(),
+        poll_empty,
+    ]
     channel = await _started_channel(load_config)
     try:
         die.set()
@@ -392,7 +414,7 @@ async def test_rebuild_failures_back_off_without_exiting_and_recover_once_starti
 async def test_a_failure_long_after_the_previous_recovery_is_immediate(load_config, harness: Harness) -> None:
     """The backoff counts recoveries close together; one that follows a quiet period recovers at once."""
     die = asyncio.Event()
-    harness.behaviours[:] = [exit_with(RuntimeError("first")), exit_after(die, RuntimeError("later")), hang]
+    harness.behaviours[:] = [exit_with(RuntimeError("first")), exit_after(die, RuntimeError("later")), poll_empty]
     channel = await _started_channel(load_config)
     try:
         await _until(lambda: len(harness.apps) == 2)
@@ -407,7 +429,7 @@ async def test_a_failure_long_after_the_previous_recovery_is_immediate(load_conf
 @pytest.mark.asyncio
 async def test_stop_does_not_reschedule_polling(load_config, harness: Harness) -> None:
     """Stopping the channel ends the polling task, and that clean exit must not start a new polling loop."""
-    harness.behaviours[:] = [hang]
+    harness.behaviours[:] = [poll_empty]
     channel = await _started_channel(load_config)
     await channel.stop()
     await asyncio.sleep(0.05)
@@ -430,7 +452,7 @@ async def test_stop_during_the_backoff_wait_does_not_rebuild_polling(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(telegram_module, "_sleep", gated_sleep, raising=False)
-    harness.behaviours[:] = [exit_with(RuntimeError("first")), exit_with(RuntimeError("second")), hang]
+    harness.behaviours[:] = [exit_with(RuntimeError("first")), exit_with(RuntimeError("second")), poll_empty]
     channel = await _started_channel(load_config)
     try:
         await _until(lambda: len(harness.apps) == 2)
@@ -447,7 +469,7 @@ async def test_a_failing_cleanup_step_does_not_skip_the_remaining_steps(load_con
     """When stopping the application fails, its clients are still shut down, and each failure is logged with its cause."""
     die = asyncio.Event()
     boom = RuntimeError("app.stop failed")
-    harness.behaviours[:] = [exit_after(die, RuntimeError("dead")), hang]
+    harness.behaviours[:] = [exit_after(die, RuntimeError("dead")), poll_empty]
     channel = await _started_channel(load_config)
     try:
         app = harness.apps[0]
@@ -475,7 +497,7 @@ async def test_a_cleanup_step_that_ignores_cancellation_is_abandoned_after_its_t
     """A cleanup step that neither returns nor unwinds is abandoned once its timeout passes; shutdown still runs."""
     die = asyncio.Event()
     release = asyncio.Event()
-    harness.behaviours[:] = [exit_after(die, RuntimeError("dead")), hang]
+    harness.behaviours[:] = [exit_after(die, RuntimeError("dead")), poll_empty]
     channel = await _started_channel(load_config)
     try:
         app = harness.apps[0]
@@ -498,7 +520,7 @@ async def test_a_cleanup_step_that_ignores_cancellation_is_abandoned_after_its_t
 @pytest.mark.asyncio
 async def test_stuck_alive_polling_task_is_cancelled_and_rebuilt(load_config, harness: Harness) -> None:
     """A polling task that stays alive without any get_updates activity is cancelled and polling rebuilt."""
-    harness.behaviours[:] = [hang, hang]
+    harness.behaviours[:] = [hang, poll_empty]
     channel = await _started_channel(load_config)
     try:
         telegram_module._last_poll_activity = time.monotonic() - 1000.0
@@ -532,7 +554,7 @@ async def test_stuck_alive_polling_task_that_ignores_cancel_exits_the_process(lo
 @pytest.mark.asyncio
 async def test_polling_with_recent_activity_is_left_alone(load_config, harness: Harness) -> None:
     """A live polling task whose get_updates calls keep starting is never cancelled."""
-    harness.behaviours[:] = [hang]
+    harness.behaviours[:] = [poll_empty]
     channel = await _started_channel(load_config)
     try:
         await asyncio.sleep(0.1)
@@ -562,7 +584,7 @@ async def test_exit_seen_while_a_recovery_is_running_starts_nothing(load_config,
 @pytest.mark.asyncio
 async def test_done_callback_for_a_task_that_is_no_longer_polling_starts_nothing(load_config, harness: Harness) -> None:
     """Only the current polling task owns recovery; a finished task from elsewhere is ignored."""
-    harness.behaviours[:] = [hang]
+    harness.behaviours[:] = [poll_empty]
     channel = await _started_channel(load_config)
     try:
         dead = asyncio.create_task(exit_with(RuntimeError("ignored"))())
@@ -586,7 +608,7 @@ async def test_a_get_updates_call_that_outlives_its_polling_task_is_cancelled_at
         await asyncio.Event().wait()
 
     stuck = asyncio.create_task(telegram_module._wrap_get_updates(never_returns)(Bot("123456:abc")))
-    harness.behaviours[:] = [hang]
+    harness.behaviours[:] = [poll_empty]
     channel = await _started_channel(load_config)
     try:
         await asyncio.sleep(0.01)  # inside the watchdog, long before its deadline
