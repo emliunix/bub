@@ -69,6 +69,10 @@ _CONTEXT_LENGTH_RE = re.compile(
     r"|token.{0,10}limit|prompt.{0,10}too long|tokens? > \d+ maximum",
     re.IGNORECASE,
 )
+# ZAI refuses a prompt over the model's limit with HTTP 400 and the error object {'code': '1261',
+# 'message': 'Prompt exceeds max length'}. The client keeps that object only as text, so the code is read
+# from the text (gateway journal, 2026-11-01). The code alone means a prompt over the limit; the wording does not.
+_ZAI_PROMPT_OVERFLOW_CODE_RE = re.compile(r"""["']code["']\s*:\s*["']?1261["']?(?!\d)""")
 MAX_AUTO_HANDOFF = 1
 
 
@@ -409,7 +413,8 @@ class Agent:
                 },
                 **metas,
             ),
-            TapeEntry.system(CONTEXT_EXCEEDED_HAND_OFF_PROMPT, **metas),
+            # The note is the user turn that re-opens the truncated context.
+            prompt_entry(CONTEXT_EXCEEDED_HAND_OFF_PROMPT, **metas),
         ]
         return await create_chat(entries)
 
@@ -548,7 +553,7 @@ class Agent:
 
 
 def _is_context_length_error(msg: str) -> bool:
-    return bool(_CONTEXT_LENGTH_RE.search(msg))
+    return bool(_CONTEXT_LENGTH_RE.search(msg) or _ZAI_PROMPT_OVERFLOW_CODE_RE.search(msg))
 
 
 def _ensure_text_prompt(prompt: Prompt):
