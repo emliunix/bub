@@ -8,9 +8,21 @@ from typing import Any, cast
 
 import pluggy
 from loguru import logger
-from republic import AsyncStreamEvents, TextEvent
+from republic import AsyncStreamEvents, ErrorEvent, TextEvent
 
 from bub.types import Envelope
+
+
+class ModelStreamError(Exception):
+    """A `run_model_stream` stream ended with an error event, so the turn failed.
+
+    `partial_output` is the text the stream produced before the error.
+    """
+
+    def __init__(self, partial_output: str, error: Exception) -> None:
+        super().__init__(f"{type(error).__name__}: {error}")
+        self.partial_output = partial_output
+        self.error = error
 
 
 class HookRuntime:
@@ -169,10 +181,16 @@ class HookRuntime:
             elif hasattr(plugin, "run_model_stream"):
                 stream = await self.call_first("run_model_stream", prompt=prompt, session_id=session_id, state=state)
                 text = ""
+                error: Exception | None = None
                 async for event in stream:
                     match event:
                         case TextEvent(content=content):
                             text += content or ""
+                        case ErrorEvent(error=stream_error):
+                            error = stream_error
+                if error is not None:
+                    # The stream is consumed to its end so its producer can clean up; a failed stream is not a reply.
+                    raise ModelStreamError(text, error)
                 return text
         return None
 
