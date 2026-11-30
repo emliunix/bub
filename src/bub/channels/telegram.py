@@ -63,10 +63,12 @@ _POLL_STALE_THRESHOLD = 3.0 * _GET_UPDATES_DEADLINE
 # How long a cancelled stuck polling task gets to end before the process exits for systemd to restart it.
 _POLL_CANCEL_GRACE = 30.0
 
-# Recovery: every cleanup step of the old polling setup gets this long, so four steps stay under systemd's default 90 s
-# stop timeout. Recoveries close together wait before rebuilding, doubling up to the maximum. Polling tasks that keep
-# dying right after a rebuild end the process; a rebuild that cannot start does not.
-_TEARDOWN_STEP_TIMEOUT = 15.0
+# Recovery: every cleanup step of the old polling setup gets this long, so four steps stay under this unit's 45 s stop
+# timeout (systemd stops do not wait for stop() today: bub installs no SIGTERM handler). Recoveries close together
+# wait before rebuilding, doubling up to the maximum. Polling tasks that keep dying right after a rebuild end the
+# process; a rebuild that cannot start does not, and neither does a poll that ran for a while first.
+_POLL_CRASH_WINDOW = 60.0
+_TEARDOWN_STEP_TIMEOUT = 10.0
 _RESCHEDULE_FAILURE_WINDOW = 300.0
 _RESCHEDULE_BACKOFF_BASE = 1.0
 _RESCHEDULE_BACKOFF_MAX = 60.0
@@ -290,6 +292,7 @@ class TelegramChannel(Channel):
         self._liveness_task: asyncio.Task[None] | None = None
         self._reschedule_task: asyncio.Task[None] | None = None
         self._liveness_cancel_requested = False
+        self._polling_started_at: float | None = None
         self._reschedule_count = 0
         self._fast_recoveries = 0
         self._crash_streak = 0
@@ -344,6 +347,7 @@ class TelegramChannel(Channel):
         logger.info("telegram.start polling")
         global _last_poll_activity
         _last_poll_activity = time.monotonic()
+        self._polling_started_at = _last_poll_activity
         self._liveness_cancel_requested = False
 
         # PTB stores the polling task in a mangled attribute. Attach a done
@@ -425,18 +429,24 @@ class TelegramChannel(Channel):
         fast = self._last_recovery_time is not None and now - self._last_recovery_time < _RESCHEDULE_FAILURE_WINDOW
         self._fast_recoveries = self._fast_recoveries + 1 if fast else 1
         self._last_recovery_time = now
-        if trigger is RecoveryTrigger.START_FAILED:
-            # Nothing reaches Telegram: the environment is wrong, not the process. Retry, never restart for it.
-            self._crash_streak = 0
-        else:
-            self._crash_streak = self._crash_streak + 1 if fast else 1
+        # Only a poll that died shortly after its rebuild counts toward a process exit: one that ran for a while
+        # first was healthy, and its death is a single event. A rebuild that cannot start is the environment's fault.
+        if trigger is RecoveryTrigger.POLLING_EXIT and self._poll_died_inside_crash_window(now):
+            self._crash_streak += 1
             if self._crash_streak > _RESCHEDULE_MAX_FAST_FAILURES:
                 _exit_process(
-                    "polling_keeps_dying", crash_streak=self._crash_streak, window_s=_RESCHEDULE_FAILURE_WINDOW
+                    "polling_keeps_dying",
+                    crash_streak=self._crash_streak,
+                    crash_window_s=_POLL_CRASH_WINDOW,
                 )
+        else:
+            self._crash_streak = 0
         if self._fast_recoveries == 1:
             return 0.0
         return min(_RESCHEDULE_BACKOFF_BASE * 2.0 ** (self._fast_recoveries - 2), _RESCHEDULE_BACKOFF_MAX)
+
+    def _poll_died_inside_crash_window(self, now: float) -> bool:
+        return self._polling_started_at is not None and now - self._polling_started_at < _POLL_CRASH_WINDOW
 
     async def _teardown_polling(self) -> None:
         """Stop the updater, then the application, then its bot. Every step runs even if an earlier one failed or hung."""

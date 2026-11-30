@@ -196,9 +196,15 @@ class FakeApplication:
 
 
 class FakeApplicationBuilder:
-    def __init__(self, apps: list[FakeApplication], behaviours: list[PollBehaviour | StartFails]) -> None:
+    def __init__(
+        self,
+        apps: list[FakeApplication],
+        behaviours: list[PollBehaviour | StartFails | PollingEndsCleanly],
+        on_build: Callable[[FakeApplication], None] | None = None,
+    ) -> None:
         self._apps = apps
         self._behaviours = behaviours
+        self._on_build = on_build
 
     def token(self, _token: str) -> FakeApplicationBuilder:
         return self
@@ -213,6 +219,8 @@ class FakeApplicationBuilder:
         poll = self._behaviours.pop(0) if self._behaviours else poll_empty
         app = FakeApplication(poll)
         self._apps.append(app)
+        if self._on_build is not None:
+            self._on_build(app)
         return app
 
 
@@ -223,7 +231,8 @@ class _ExitCalled(Exception):
 class Harness:
     def __init__(self) -> None:
         self.apps: list[FakeApplication] = []
-        self.behaviours: list[PollBehaviour | StartFails] = []
+        self.behaviours: list[PollBehaviour | StartFails | PollingEndsCleanly] = []
+        self.on_build: Callable[[FakeApplication], None] | None = None  # runs on each application the channel builds
         self.delays: list[float] = []
         self.exits: list[dict[str, Any]] = []
         self.records: list[Record] = []
@@ -249,7 +258,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[Harness]:
     monkeypatch.setattr(
         telegram_module,
         "Application",
-        SimpleNamespace(builder=lambda: FakeApplicationBuilder(harness.apps, harness.behaviours)),
+        SimpleNamespace(builder=lambda: FakeApplicationBuilder(harness.apps, harness.behaviours, harness.on_build)),
     )
     monkeypatch.setattr(telegram_module, "HTTPXRequest", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(telegram_module, "_sleep", recording_sleep, raising=False)
@@ -527,8 +536,9 @@ async def test_stuck_alive_polling_task_is_cancelled_and_rebuilt(load_config, ha
         await _until(lambda: len(harness.apps) == 2)
         first = harness.apps[0].updater.last_poll_task
         assert first is not None and first.cancelled()
-        stuck = harness.logs("telegram.polling_task.stuck_alive")
-        assert len(stuck) == 1 and stuck[0]["level"].name == "ERROR"
+        exits = harness.logs("telegram.polling_task.done")
+        assert len(exits) == 1
+        assert "stuck_alive" in str(exits[0]["message"]) and exits[0]["level"].name == "ERROR"
         assert harness.exits == []
     finally:
         await _quiesce(channel, harness)
@@ -667,3 +677,66 @@ async def test_pinned_ptb_stop_then_refuses_a_second_stop_and_shutdown_closes_th
     assert updater.running is False
     with pytest.raises(RuntimeError, match="not running"):
         await updater.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_poll_that_ran_before_dying_does_not_count_toward_a_process_exit(
+    load_config, harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a poll that dies shortly after its rebuild counts toward a process exit; one that ran first does not."""
+    monkeypatch.setattr(telegram_module, "_RESCHEDULE_MAX_FAST_FAILURES", 1, raising=False)
+    monkeypatch.setattr(telegram_module, "_POLL_CRASH_WINDOW", 0.2, raising=False)
+    monkeypatch.setattr(
+        telegram_module, "_POLL_STALE_THRESHOLD", 5.0
+    )  # the monitor must not read these slow polls as stuck
+    first_die = asyncio.Event()
+    second_die = asyncio.Event()
+    harness.behaviours[:] = [
+        exit_after(first_die, RuntimeError("first")),
+        exit_after(second_die, RuntimeError("second")),
+        poll_empty,
+    ]
+    channel = await _started_channel(load_config)
+    try:
+        await asyncio.sleep(0.3)  # the first poll ran for longer than the crash window
+        first_die.set()
+        await _until(lambda: len(harness.apps) == 2)
+        await asyncio.sleep(0.3)  # so did the second
+        second_die.set()
+        await _until(lambda: len(harness.apps) == 3)
+        await asyncio.sleep(0.05)
+        assert harness.exits == []
+    finally:
+        await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_a_rebuild_leaves_nothing_started(load_config, harness: Harness) -> None:
+    """A stop that arrives while the rebuilt application is still initializing starts no polling behind it."""
+    die = asyncio.Event()
+    initializing = asyncio.Event()
+    release = asyncio.Event()
+    harness.behaviours[:] = [exit_with(RuntimeError("first")), poll_empty]
+
+    async def parked_initialize() -> None:
+        initializing.set()
+        await release.wait()
+
+    def park_the_rebuilt_application(app: FakeApplication) -> None:
+        if len(harness.apps) == 2:  # the rebuilt application, not the first one
+            app.initialize = parked_initialize  # type: ignore[method-assign]
+
+    harness.on_build = park_the_rebuilt_application
+    channel = await _started_channel(load_config)
+    try:
+        die.set()
+        await _until(initializing.is_set)
+        await channel.stop()
+        release.set()
+        await asyncio.sleep(0.05)
+        rebuilt = harness.apps[1]
+        assert "start" not in rebuilt.events
+        assert rebuilt.updater.poll_task is None
+        assert rebuilt.events == ["shutdown", "bot.shutdown"]
+    finally:
+        await _quiesce(channel, harness)
