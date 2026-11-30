@@ -311,6 +311,7 @@ class TelegramChannel(Channel):
         self._stop_event = stop_event
         await self._build_and_start_polling()
         self._liveness_task = asyncio.create_task(self._poll_liveness_monitor(), name="telegram-poll-liveness")
+        self._liveness_task.add_done_callback(self._on_liveness_task_done)
 
     async def _build_and_start_polling(self) -> None:
         proxy = self._settings.proxy
@@ -515,6 +516,14 @@ class TelegramChannel(Channel):
             done, _ = await asyncio.wait({task}, timeout=_POLL_CANCEL_GRACE)
             if task not in done:
                 _exit_process("stuck_polling_task_ignored_cancel", stale_s=stale, grace_s=_POLL_CANCEL_GRACE)
+
+    def _on_liveness_task_done(self, task: asyncio.Task[None]) -> None:
+        """Show a liveness monitor that died on its own: nothing else would show that polling is no longer watched."""
+        if task.cancelled() or self._stopping:
+            return
+        error = task.exception()
+        if error is not None:
+            logger.opt(exception=error).error("telegram.poll_liveness.done unexpected_exit; polling is no longer watched")
 
     async def stop(self) -> None:
         self._stopping = True

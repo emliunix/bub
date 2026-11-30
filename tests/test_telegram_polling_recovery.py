@@ -740,3 +740,22 @@ async def test_stop_during_a_rebuild_leaves_nothing_started(load_config, harness
         assert rebuilt.events == ["shutdown", "bot.shutdown"]
     finally:
         await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_a_liveness_monitor_that_dies_on_its_own_is_logged(
+    load_config, harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the liveness monitor itself dies, the log shows why: nothing else would show that polling is unwatched."""
+
+    async def dying_monitor(self: TelegramChannel) -> None:
+        raise RuntimeError("monitor bug")
+
+    monkeypatch.setattr(TelegramChannel, "_poll_liveness_monitor", dying_monitor, raising=False)
+    channel = await _started_channel(load_config)
+    try:
+        await asyncio.sleep(0.02)
+        dead = [record for record in harness.logs("telegram.poll_liveness.done") if record["exception"] is not None]
+        assert len(dead) == 1 and isinstance(dead[0]["exception"][1], RuntimeError)
+    finally:
+        await _quiesce(channel, harness)
