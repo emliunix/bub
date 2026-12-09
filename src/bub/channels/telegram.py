@@ -309,11 +309,12 @@ class TelegramChannel(Channel):
     async def start(self, stop_event: asyncio.Event) -> None:
         await self._idle_tracker.start()
         self._stop_event = stop_event
-        await self._build_and_start_polling()
+        # The first start of the process drops what queued while it was down: the standing choice for a start.
+        await self._build_and_start_polling(drop_pending_updates=True)
         self._liveness_task = asyncio.create_task(self._poll_liveness_monitor(), name="telegram-poll-liveness")
         self._liveness_task.add_done_callback(self._on_liveness_task_done)
 
-    async def _build_and_start_polling(self) -> None:
+    async def _build_and_start_polling(self, *, drop_pending_updates: bool) -> None:
         proxy = self._settings.proxy
         logger.info(
             "telegram.start allow_users_count={} allow_chats_count={} proxy_enabled={}",
@@ -344,8 +345,8 @@ class TelegramChannel(Channel):
         updater = self._app.updater
         if updater is None:
             return
-        await updater.start_polling(drop_pending_updates=True, allowed_updates=["message"])
-        logger.info("telegram.start polling")
+        await updater.start_polling(drop_pending_updates=drop_pending_updates, allowed_updates=["message"])
+        logger.info("telegram.start polling drop_pending_updates={}", drop_pending_updates)
         global _last_poll_activity
         _last_poll_activity = time.monotonic()
         self._polling_started_at = _last_poll_activity
@@ -372,6 +373,7 @@ class TelegramChannel(Channel):
         self._reschedule_task = asyncio.create_task(
             self._reschedule_polling(RecoveryTrigger.POLLING_EXIT), name="telegram-polling-reschedule"
         )
+        self._reschedule_task.add_done_callback(self._on_recovery_task_done)
 
     def _describe_polling_exit(self, task: asyncio.Task[None]) -> PollingExit:
         if task.cancelled():
@@ -414,7 +416,9 @@ class TelegramChannel(Channel):
             self._polling_task = None
             self._reschedule_count += 1
             try:
-                await self._build_and_start_polling()
+                # A rebuild keeps what queued during the outage, so those messages arrive late instead of never.
+                # The old poll's stop confirmed what it had fetched; only what nobody has seen yet is still pending.
+                await self._build_and_start_polling(drop_pending_updates=False)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -517,13 +521,25 @@ class TelegramChannel(Channel):
             if task not in done:
                 _exit_process("stuck_polling_task_ignored_cancel", stale_s=stale, grace_s=_POLL_CANCEL_GRACE)
 
+    def _on_recovery_task_done(self, task: asyncio.Task[None]) -> None:
+        """Show a recovery task that died on its own: the channel holds its reference, so asyncio reports nothing."""
+        if task.cancelled() or self._stopping:
+            return
+        error = task.exception()
+        if error is not None:
+            logger.opt(exception=error).error(
+                "telegram.polling_task.recovery.done unexpected_exit; polling was not rebuilt"
+            )
+
     def _on_liveness_task_done(self, task: asyncio.Task[None]) -> None:
         """Show a liveness monitor that died on its own: nothing else would show that polling is no longer watched."""
         if task.cancelled() or self._stopping:
             return
         error = task.exception()
         if error is not None:
-            logger.opt(exception=error).error("telegram.poll_liveness.done unexpected_exit; polling is no longer watched")
+            logger.opt(exception=error).error(
+                "telegram.poll_liveness.done unexpected_exit; polling is no longer watched"
+            )
 
     async def stop(self) -> None:
         self._stopping = True
@@ -577,8 +593,10 @@ class TelegramChannel(Channel):
             await update.message.reply_text("Access denied.")
             return
         session_id = f"{self.name}:{chat_id}"
+
         def _on_idle(session_id, chat_id) -> Callable[[], Coroutine[None, None, None]]:
             return lambda: self._on_session_idle(session_id, chat_id)
+
         if not self._idle_tracker.is_registered(session_id):
             logger.info("telegram.idle.register session_id={}", session_id)
             await self._idle_tracker.register(

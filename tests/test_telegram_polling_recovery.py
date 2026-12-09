@@ -109,10 +109,10 @@ class FakeUpdater:
 
     async def start_polling(self, **kwargs: Any) -> None:
         self._running = True
+        self.start_kwargs = kwargs  # recorded even when the start fails: it is what the channel asked for
         if self._start_error is not None:
             self._running = False
             raise self._start_error
-        self.start_kwargs = kwargs
         self._stop_event = asyncio.Event()
         task = asyncio.create_task(self._poll_loop(), name="fake-polling")
         self._Updater__polling_task = task
@@ -759,3 +759,154 @@ async def test_a_liveness_monitor_that_dies_on_its_own_is_logged(
         assert len(dead) == 1 and isinstance(dead[0]["exception"][1], RuntimeError)
     finally:
         await _quiesce(channel, harness)
+
+
+def steady_then_dies(seconds: float, error: BaseException) -> PollBehaviour:
+    """Poll in a healthy way for ``seconds``, then die with ``error``."""
+
+    async def behaviour() -> None:
+        await asyncio.sleep(seconds)
+        raise error
+
+    return behaviour
+
+
+@pytest.mark.asyncio
+async def test_a_steady_poll_between_two_young_deaths_prevents_a_process_exit(
+    load_config, harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A poll that ran for a while resets the count: young death, steady poll, young death, limit one, and no exit."""
+    monkeypatch.setattr(telegram_module, "_RESCHEDULE_MAX_FAST_FAILURES", 1, raising=False)
+    monkeypatch.setattr(telegram_module, "_POLL_CRASH_WINDOW", 1.0, raising=False)
+    monkeypatch.setattr(telegram_module, "_POLL_STALE_THRESHOLD", 5.0)  # the monitor must not read these polls as stuck
+    monkeypatch.setattr(
+        telegram_module, "_RESCHEDULE_BACKOFF_MAX", 0.05, raising=False
+    )  # keep the three recoveries quick
+    harness.behaviours[:] = [
+        steady_then_dies(0.02, RuntimeError("young death")),
+        steady_then_dies(1.2, RuntimeError("death after a steady poll")),
+        steady_then_dies(0.02, RuntimeError("young death again")),
+        poll_empty,
+    ]
+    channel = await _started_channel(load_config)
+    try:
+        await _until(lambda: len(harness.exits) >= 1 or len(harness.apps) >= 4, timeout=15.0)
+        assert harness.exits == []
+        assert len(harness.apps) == 4
+    finally:
+        await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_task_that_dies_on_its_own_is_logged(
+    load_config, harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the recovery task dies of a bug, the log shows why; the channel holds its reference, so asyncio reports nothing."""
+    harness.behaviours[:] = [exit_with(RuntimeError("first"))]
+
+    async def dying_recovery(self: TelegramChannel, trigger: Any) -> None:
+        raise RuntimeError("recovery bug")
+
+    monkeypatch.setattr(TelegramChannel, "_reschedule_polling", dying_recovery, raising=False)
+    channel = await _started_channel(load_config)
+    try:
+        await asyncio.sleep(0.05)
+        recovery = channel._reschedule_task
+        assert recovery is not None and recovery.done() and not recovery.cancelled()
+        dead = [
+            record for record in harness.logs("telegram.polling_task.recovery.done") if record["exception"] is not None
+        ]
+        assert len(dead) == 1 and isinstance(dead[0]["exception"][1], RuntimeError)
+    finally:
+        await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_the_first_start_drops_what_queued_while_the_process_was_down(load_config, harness: Harness) -> None:
+    """A process start keeps the standing choice: a backlog from downtime is not replayed."""
+    harness.behaviours[:] = [poll_empty]
+    channel = await _started_channel(load_config)
+    try:
+        assert harness.apps[0].updater.start_kwargs["drop_pending_updates"] is True
+    finally:
+        await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_keeps_what_queued_during_the_outage(load_config, harness: Harness) -> None:
+    """The poll that replaces a dead one receives the messages Telegram queued meanwhile, instead of dropping them."""
+    harness.behaviours[:] = [exit_with(RuntimeError("first")), poll_empty]
+    channel = await _started_channel(load_config)
+    try:
+        await _until(lambda: len(harness.apps) == 2)
+        assert harness.apps[1].updater.start_kwargs["drop_pending_updates"] is False
+    finally:
+        await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_after_a_stuck_poll_keeps_what_queued_during_the_outage(load_config, harness: Harness) -> None:
+    """After a poll that stopped making progress for minutes, the backlog is delivered too."""
+    harness.behaviours[:] = [hang, poll_empty]
+    channel = await _started_channel(load_config)
+    try:
+        telegram_module._last_poll_activity = time.monotonic() - 1000.0
+        await _until(lambda: len(harness.apps) == 2)
+        assert harness.apps[1].updater.start_kwargs["drop_pending_updates"] is False
+    finally:
+        await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_every_rebuild_of_one_recovery_keeps_what_queued(load_config, harness: Harness) -> None:
+    """A start that fails and is retried is still the same recovery: none of its rebuilds drops the queue."""
+    harness.behaviours[:] = [exit_with(RuntimeError("first")), StartFails(), poll_empty]
+    channel = await _started_channel(load_config)
+    try:
+        await _until(lambda: len(harness.apps) == 3)
+        asked = [app.updater.start_kwargs["drop_pending_updates"] for app in harness.apps[1:]]
+        assert asked == [False, False]
+    finally:
+        await _quiesce(channel, harness)
+
+
+@pytest.mark.asyncio
+async def test_pinned_ptb_a_start_asks_for_every_unconfirmed_update_and_a_stop_confirms_what_it_fetched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the rebuild relies on, pinned against the real python-telegram-bot.
+
+    A start asks Telegram from the beginning unless it is told to drop the pending updates, and a clean stop
+    confirms the updates it fetched. So a rebuilt poll receives what queued in between, and nothing twice.
+    """
+    calls: list[dict[str, Any]] = []
+    batches: list[list[Any]] = []
+
+    async def get_updates(self, **kwargs: Any) -> list[Any]:
+        calls.append(kwargs)
+        await asyncio.sleep(0.01)  # no long polling here: keep the loop from spinning
+        return batches.pop(0) if batches else []
+
+    async def delete_webhook(self, **kwargs: Any) -> bool:
+        calls.append(kwargs)
+        return True
+
+    async def initialize(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(Bot, "get_updates", get_updates)
+    monkeypatch.setattr(Bot, "delete_webhook", delete_webhook)
+    monkeypatch.setattr(Bot, "initialize", initialize)
+    for flag in (True, False):
+        calls.clear()
+        batches[:] = [[SimpleNamespace(update_id=41), SimpleNamespace(update_id=42)]]
+        updater = Updater(bot=Bot("123456:abc"), update_queue=asyncio.Queue())
+        await updater.initialize()
+        await updater.start_polling(drop_pending_updates=flag)
+        await asyncio.sleep(0.05)
+        await updater.stop()
+        drops = [call["drop_pending_updates"] for call in calls if "drop_pending_updates" in call]
+        offsets = [call["offset"] for call in calls if "offset" in call]
+        assert drops == [flag]
+        assert offsets[0] == 0  # a start does not resume where an earlier poll left off
+        assert offsets[-1] == 43  # the stop confirms the two fetched updates: the last one and one
