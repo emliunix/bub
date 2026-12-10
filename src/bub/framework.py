@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,8 +15,8 @@ from loguru import logger
 from republic import AsyncTapeStore, ErrorEvent, RepublicError, TapeContext, TextEvent
 
 from bub import configure
-from bub.envelope import content_of, field_of, unpack_batch
-from bub.hook_runtime import _SKIP_VALUE, HookRuntime
+from bub.envelope import content_of, field_of, normalize_envelope, unpack_batch
+from bub.hook_runtime import _SKIP_VALUE, HookRuntime, ModelStreamError
 from bub.hookspecs import BUB_HOOK_NAMESPACE, BubHookSpecs
 from bub.types import Envelope, MessageHandler, OutboundChannelRouter, TurnResult
 
@@ -33,6 +33,24 @@ DEFAULT_CONFIG_FILE = (DEFAULT_HOME / "config.yml").resolve()
 class PluginStatus:
     is_success: bool
     detail: str | None = None
+
+
+# Longest reason carried on a failed turn's outbound. The full text is in the log.
+ERROR_TEXT_LIMIT = 500
+
+
+def error_text(error: BaseException) -> str:
+    """Name and message of an error, bounded, for carrying on an outbound."""
+
+    return f"{type(error).__name__}: {error}"[:ERROR_TEXT_LIMIT]
+
+
+@dataclass(frozen=True)
+class ModelRun:
+    """What one model call returned: its text, and the error that ended it early, if any."""
+
+    output: str
+    error: Exception | None = None
 
 
 class BubFramework:
@@ -124,8 +142,10 @@ class BubFramework:
             if not prompt:
                 prompt = content_of(inbound)
             model_output = ""
+            turn_error: Exception | None = None
             try:
-                model_output = await self._run_model(inbound, prompt, session_id, state, stream_output)
+                run = await self._run_model(inbound, prompt, session_id, state, stream_output)
+                model_output, turn_error = run.output, run.error
             finally:
                 await self._hook_runtime.call_many(
                     "save_state",
@@ -135,7 +155,7 @@ class BubFramework:
                     model_output=model_output,
                 )
 
-            outbounds = await self._collect_outbounds(inbound, session_id, state, model_output)
+            outbounds = await self._collect_outbounds(inbound, session_id, state, model_output, turn_error)
             for outbound in outbounds:
                 await self._hook_runtime.call_many("dispatch_outbound", message=outbound)
             return TurnResult(session_id=session_id, prompt=prompt, model_output=model_output, outbounds=outbounds)
@@ -151,17 +171,24 @@ class BubFramework:
         session_id: str,
         state: dict[str, Any],
         stream_output: bool,
-    ) -> str:
+    ) -> ModelRun:
         if not stream_output:
-            output = await self._hook_runtime.run_model(prompt=prompt, session_id=session_id, state=state)
+            # This is the path the gateway runs. A stream that ended in an error makes the turn a failed one:
+            # the failure is carried on the turn's own outbound, where the channel that waits for an answer
+            # reads it. It is not reported through `on_error`, which would post a separate message to the
+            # channel; the gateway's chat sessions have never sent one.
+            try:
+                output = await self._hook_runtime.run_model(prompt=prompt, session_id=session_id, state=state)
+            except ModelStreamError as failure:
+                return ModelRun(output=failure.partial_output, error=failure.error)
             if output is None:
                 await self._hook_runtime.notify_error(
                     stage="run_model",
                     error=RuntimeError("no model skill returned output"),
                     message=inbound,
                 )
-                return prompt if isinstance(prompt, str) else content_of(inbound)
-            return output
+                return ModelRun(output=prompt if isinstance(prompt, str) else content_of(inbound))
+            return ModelRun(output=output)
         stream = await self._hook_runtime.run_model_stream(prompt=prompt, session_id=session_id, state=state)
         if stream is None:
             await self._hook_runtime.notify_error(
@@ -169,9 +196,10 @@ class BubFramework:
                 error=RuntimeError("no model skill returned output"),
                 message=inbound,
             )
-            return prompt if isinstance(prompt, str) else content_of(inbound)
+            return ModelRun(output=prompt if isinstance(prompt, str) else content_of(inbound))
         else:
             parts: list[str] = []
+            turn_error: Exception | None = None
             if self._outbound_router is not None:
                 stream = self._outbound_router.wrap_stream(inbound, stream)
             async for event in stream:
@@ -179,10 +207,11 @@ class BubFramework:
                     case TextEvent(content=content):
                         parts.append(content or "")
                     case ErrorEvent(error=err):
+                        turn_error = err
                         await self._hook_runtime.notify_error(
                             stage="run_model", error=err, message=inbound
                         )
-            return "".join(parts)
+            return ModelRun(output="".join(parts), error=turn_error)
 
     def hook_report(self) -> dict[str, list[str]]:
         """Return hook implementation summary for diagnostics."""
@@ -216,6 +245,7 @@ class BubFramework:
         session_id: str,
         state: dict[str, Any],
         model_output: str,
+        turn_error: Exception | None = None,
     ) -> list[Envelope]:
         batches = await self._hook_runtime.call_many(
             "render_outbound",
@@ -228,7 +258,9 @@ class BubFramework:
         for batch in batches:
             outbounds.extend(unpack_batch(batch))
         if outbounds:
-            return outbounds
+            if turn_error is None:
+                return outbounds
+            return [_as_failed(outbound, turn_error) for outbound in outbounds]
 
         fallback: dict[str, Any] = {
             "content": model_output,
@@ -240,6 +272,9 @@ class BubFramework:
             fallback["channel"] = channel
         if chat_id is not None:
             fallback["chat_id"] = chat_id
+        if turn_error is not None:
+            fallback["kind"] = "error"
+            fallback["context"] = {"error": error_text(turn_error)}
         return [fallback]
 
     def get_channels(self, message_handler: MessageHandler) -> dict[str, Channel]:
@@ -301,3 +336,20 @@ class BubFramework:
     async def shutdown(self) -> None:
         """Call the close hook for all plugins."""
         await self._hook_runtime.call_many("shutdown")
+
+
+def _as_failed(outbound: Envelope, error: Exception) -> Envelope:
+    """A copy of `outbound` that says its turn failed: kind "error" and the reason in its context.
+
+    The content is left as it is, so a channel that does not read the kind shows what it would have shown.
+    """
+    from bub.channels.message import ChannelMessage  # here: the channels package imports this module
+
+    reason = error_text(error)
+    if isinstance(outbound, ChannelMessage):
+        return replace(outbound, kind="error", context={**outbound.context, "error": reason})
+    failed = normalize_envelope(outbound)
+    failed["kind"] = "error"
+    context = failed.get("context")
+    failed["context"] = {**(context if isinstance(context, dict) else {}), "error": reason}
+    return failed
